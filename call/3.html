@@ -198,7 +198,6 @@
             const peer = useRef(null);
             const mqttClient = useRef(null);
             const returnStreamRef = useRef(null);
-            const pendingReturnCalls = useRef([]);
 
             useEffect(() => {
                 mqttClient.current = mqtt.connect(MQTT_BROKER);
@@ -215,8 +214,7 @@
                     if (match) {
                         const slotId = parseInt(match[1]);
                         if (slotId >= 1 && slotId <= 3) {
-                            // Si tenemos retorno activo, respondemos con el stream de retorno
-                            // Si no, respondemos sin stream para mantener la conexión abierta
+                            // Responder con el stream de retorno si está activo, sino sin stream
                             call.answer(returnStreamRef.current || undefined);
                             
                             call.on('stream', (stream) => {
@@ -268,7 +266,7 @@
                     setTalkbackActive(false);
                     talkbackRef.current = false;
                 } else {
-                    // Encender retorno - pedir permisos de audio (y video si está disponible)
+                    // Encender retorno - pedir permisos de audio
                     try {
                         let constraints = { 
                             audio: selectedAudio ? { deviceId: { exact: selectedAudio } } : true 
@@ -321,7 +319,9 @@
             };
 
             const copyLink = (mode, slotId) => {
-                const url = `${window.location.href.split('?')[0]}?mode=${mode}&room=${roomName}&slot=${slotId}`;
+                // Usar la URL base actual sin parámetros para evitar 404 en subcarpetas
+                const baseUrl = window.location.origin + window.location.pathname;
+                const url = `${baseUrl}?mode=${mode}&room=${roomName}&slot=${slotId}`;
                 navigator.clipboard.writeText(url); 
                 alert(`Enlace de ${mode.toUpperCase()} (Móvil ${slotId}) copiado.`);
             };
@@ -574,7 +574,10 @@
                     <div className="lobby-container"><div className="glass-box">
                         <h1 className="text-3xl font-black mb-6 uppercase text-blue-500 tracking-tighter">StreamCall PRO (3 CANALES)</h1>
                         <input value={appState.room} onChange={(e) => setAppState({...appState, room: e.target.value.toUpperCase()})} placeholder="NOMBRE SALA" />
-                        <button className="btn btn-blue w-full py-4 text-lg" onClick={() => window.location.href=`?mode=director&room=${appState.room}`}>ABRIR DASHBOARD DIRECTOR</button>
+                        <button className="btn btn-blue w-full py-4 text-lg" onClick={() => {
+                            const baseUrl = window.location.origin + window.location.pathname;
+                            window.location.href = `${baseUrl}?mode=director&room=${appState.room}`;
+                        }}>ABRIR DASHBOARD DIRECTOR</button>
                     </div></div>
                 );
             }
