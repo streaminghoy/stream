@@ -106,7 +106,8 @@
     <div id="root"></div>
 
     <script>
-        window.addEventListener('load', function() {
+        // Verificación de CDN con retry
+        function checkLibraries() {
             const checks = {
                 'React': typeof React !== 'undefined',
                 'ReactDOM': typeof ReactDOM !== 'undefined',
@@ -121,10 +122,22 @@
                     '<span style="color:#ef4444;font-size:18px">ERROR: No cargaron:<br><b>' + missing.join(', ') + '</b></span>';
                 document.querySelector('.loader-spinner').style.borderTopColor = '#ef4444';
                 document.getElementById('loader-fallback').classList.remove('hidden');
-            } else {
-                document.getElementById('loader').classList.add('hidden');
+                return false;
             }
-        });
+            return true;
+        }
+
+        // Intentar verificar inmediatamente y también después de un delay
+        if (checkLibraries()) {
+            document.getElementById('loader').classList.add('hidden');
+        } else {
+            // Reintentar después de 2 segundos
+            setTimeout(function() {
+                if (checkLibraries()) {
+                    document.getElementById('loader').classList.add('hidden');
+                }
+            }, 2000);
+        }
     </script>
 
     <script type="text/babel">
@@ -214,13 +227,11 @@
                     if (match) {
                         const slotId = parseInt(match[1]);
                         if (slotId >= 1 && slotId <= 3) {
-                            // Responder con el stream de retorno si está activo, sino sin stream
                             call.answer(returnStreamRef.current || undefined);
                             
                             call.on('stream', (stream) => {
                                 setSlots(prev => ({ ...prev, [slotId]: { ...prev[slotId], connected: true, stream: stream } }));
                                 
-                                // Si hay retorno activo, enviarlo a este guest
                                 if (talkbackRef.current && returnStreamRef.current) {
                                     setTimeout(() => { 
                                         const retCall = peer.current.call(`sc_guest_${roomName.toUpperCase()}_${slotId}`, returnStreamRef.current);
@@ -260,25 +271,21 @@
                 setIfbError(null);
                 
                 if (talkbackActive) {
-                    // Apagar retorno
                     returnStreamRef.current?.getTracks().forEach(t => t.stop());
                     returnStreamRef.current = null;
                     setTalkbackActive(false);
                     talkbackRef.current = false;
                 } else {
-                    // Encender retorno - pedir permisos de audio
                     try {
                         let constraints = { 
                             audio: selectedAudio ? { deviceId: { exact: selectedAudio } } : true 
                         };
                         
-                        // Intentar con audio primero, si falla probar sin especificar deviceId
                         let s;
                         try {
                             s = await navigator.mediaDevices.getUserMedia(constraints);
                         } catch (err) {
                             if (err.name === 'NotFoundError' || err.name === 'OverconstrainedError') {
-                                // El deviceId específico no funciona, probar con audio genérico
                                 s = await navigator.mediaDevices.getUserMedia({ audio: true });
                             } else {
                                 throw err;
@@ -289,7 +296,6 @@
                         setTalkbackActive(true);
                         talkbackRef.current = true;
                         
-                        // Enviar retorno a todos los guests conectados
                         let delay = 0;
                         [1, 2, 3].forEach(slotId => {
                             if (slots[slotId].connected) {
@@ -319,7 +325,6 @@
             };
 
             const copyLink = (mode, slotId) => {
-                // Usar la URL base actual sin parámetros para evitar 404 en subcarpetas
                 const baseUrl = window.location.origin + window.location.pathname;
                 const url = `${baseUrl}?mode=${mode}&room=${roomName}&slot=${slotId}`;
                 navigator.clipboard.writeText(url); 
@@ -583,7 +588,18 @@
             }
             return null;
         };
-        ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+        
+        // Renderizar la app y ocultar el loader
+        try {
+            const root = ReactDOM.createRoot(document.getElementById('root'));
+            root.render(<App />);
+            document.getElementById('loader').classList.add('hidden');
+        } catch (err) {
+            console.error('Error al renderizar:', err);
+            document.getElementById('loader-text').innerHTML = 
+                '<span style="color:#ef4444;font-size:18px">ERROR al iniciar la app:<br><b>' + err.message + '</b></span>';
+            document.querySelector('.loader-spinner').style.borderTopColor = '#ef4444';
+        }
     </script>
 </body>
 </html>
