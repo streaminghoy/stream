@@ -1,0 +1,772 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LipCam Director</title>
+<!--
+  LipCam Director — auto-switch de cámaras por movimiento de boca (visual-only VAD).
+  - Detección: MediaPipe FaceLandmarker (blendshapes + landmarks), corre 100% local (WASM/GPU).
+  - Decisión: motor de reglas con histéresis, tiempos mínimos de plano, solapamiento y risa → plano general.
+  - Salidas: OBS (obs-websocket v5), vMix (HTTP API), Bitfocus Companion (HTTP), HTTP genérico (sMix u otro).
+  Abrir en Chrome desde http://localhost (python -m http.server) o file://. Ver README.md.
+-->
+<style>
+  :root{
+    --bg:#0b0d10; --panel:#14181d; --line:#232a32; --txt:#d7dde4; --mut:#7d8894;
+    --pgm:#e5322d; --pvw:#f2a516; --ok:#2fbf71; --info:#3b8eea; --laugh:#f5d90a;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--txt);font:13px/1.35 system-ui,Segoe UI,Roboto,sans-serif}
+  button,select,input{font:inherit;color:inherit}
+  header{display:flex;gap:10px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--line);background:#0f1215;flex-wrap:wrap}
+  .brand{font-weight:700;font-size:15px;letter-spacing:.3px;margin-right:auto}
+  .brand small{font-weight:400;color:var(--mut);margin-left:6px}
+  .btn{background:#1d232a;border:1px solid #2d3640;border-radius:6px;padding:6px 12px;cursor:pointer}
+  .btn:hover{border-color:#4a5866}
+  .auto{font-weight:800;min-width:120px}
+  .auto.on{background:var(--ok);border-color:var(--ok);color:#04140b}
+  .auto.off{background:#3a1414;border-color:#6b2020}
+  .chip{padding:4px 9px;border-radius:999px;background:#1a2027;border:1px solid var(--line);color:var(--mut);white-space:nowrap}
+  .chip.ok{color:var(--ok);border-color:#1f5e3c}
+  .chip.err{color:#ff6b66;border-color:#6b2020}
+  .chip.warn{color:var(--pvw);border-color:#6b4a10}
+
+  #shots{display:flex;gap:8px;padding:10px 12px;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+  .shot{min-width:150px;padding:12px 14px;border-radius:8px;border:2px solid #2d3640;background:#161b21;cursor:pointer;text-align:left}
+  .shot b{display:block;font-size:15px}
+  .shot span{color:var(--mut);font-size:11px}
+  .shot.pgm{background:var(--pgm);border-color:var(--pgm);color:#fff}
+  .shot.pgm span{color:#ffd9d7}
+  .shot.cand:not(.pgm){border-color:var(--pvw)}
+  #reason{padding:6px 12px;color:var(--mut);border-bottom:1px solid var(--line)}
+  #reason b{color:var(--txt)}
+
+  main{display:grid;grid-template-columns:1fr 420px;height:calc(100% - 175px);min-height:400px}
+  #stages{padding:10px;display:grid;gap:10px;grid-auto-rows:min-content;overflow:auto}
+  .stage{position:relative;background:#000;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .stage video,.stage canvas{display:block;width:100%;height:auto}
+  .stage canvas{position:absolute;inset:0;height:100%}
+  .stage .tag{position:absolute;left:8px;top:8px;background:#000a;padding:3px 8px;border-radius:4px;font-size:12px}
+  .stage .empty{aspect-ratio:16/9;display:grid;place-items:center;color:var(--mut)}
+
+  aside{border-left:1px solid var(--line);overflow:auto;padding:10px;background:#0f1215}
+  details{background:var(--panel);border:1px solid var(--line);border-radius:8px;margin-bottom:10px}
+  summary{cursor:pointer;padding:8px 10px;font-weight:600}
+  .body{padding:4px 10px 10px}
+  .grid{display:grid;grid-template-columns:1fr 110px;gap:6px 8px;align-items:center}
+  .grid label{color:var(--mut)}
+  .grid input[type=number],.grid select,.grid input[type=text],.grid input[type=password]{width:100%}
+  .wide{grid-column:1 / -1}
+  input,select{background:#0c0f13;border:1px solid #2d3640;border-radius:5px;padding:4px 6px}
+  input[type=checkbox]{width:auto}
+  .hint{color:var(--mut);font-size:11px;margin:6px 0 0}
+
+  .person{border:1px solid var(--line);border-radius:8px;padding:8px;margin-bottom:8px;background:#11151a}
+  .person .row{display:flex;gap:6px;align-items:center;margin-bottom:6px}
+  .person .row input[type=text]{flex:1}
+  .dot{width:12px;height:12px;border-radius:50%;flex:none}
+  .meter{position:relative;height:16px;background:#0a0c0f;border:1px solid #2a323b;border-radius:4px;overflow:hidden}
+  .meter i{position:absolute;left:0;top:0;bottom:0;background:var(--info);transition:width .05s linear}
+  .meter.spk i{background:var(--ok)}
+  .meter u{position:absolute;top:0;bottom:0;width:2px}
+  .meter u.on{background:var(--pgm)} .meter u.off{background:var(--pvw)}
+  .flags{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+  .flag{font-size:11px;padding:2px 7px;border-radius:4px;background:#1a2027;color:var(--mut)}
+  .flag.spk{background:var(--ok);color:#04140b;font-weight:700}
+  .flag.lau{background:var(--laugh);color:#1d1a00;font-weight:700}
+  .flag.nf{background:#3a1414;color:#ff8a85}
+  .flag.sim{background:#2a1f45;color:#c9b6ff}
+  #log{margin:0;max-height:220px;overflow:auto;font:11px/1.4 ui-monospace,Consolas,monospace;color:#aeb8c2;white-space:pre-wrap}
+  footer{position:fixed;bottom:0;left:0;right:0;padding:4px 12px;font-size:11px;color:var(--mut);background:#0f1215;border-top:1px solid var(--line)}
+  kbd{background:#1d232a;border:1px solid #2d3640;border-radius:3px;padding:0 4px}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">LipCam Director <small>auto-switch por movimiento de boca</small></div>
+  <span class="chip" id="chEngine">Motor: detenido</span>
+  <span class="chip" id="chOut">Salida: —</span>
+  <span class="chip" id="chFps">— fps</span>
+  <button class="btn" id="btnStart">▶ Iniciar cámaras</button>
+  <button class="btn auto off" id="btnAuto">AUTO OFF</button>
+</header>
+
+<section id="shots"></section>
+<div id="reason">PGM: <b id="pgmName">—</b> · <span id="pgmWhy">—</span> &nbsp;|&nbsp; candidato: <span id="candName">—</span></div>
+
+<main>
+  <section id="stages"></section>
+  <aside>
+    <details open><summary>Personas</summary><div class="body" id="persons"></div></details>
+
+    <details open><summary>Director (reglas de corte)</summary><div class="body"><div class="grid">
+      <label>Confirmación del candidato (ms)</label><input type="number" step="50" data-k="dir.confirmMs">
+      <label>Duración mínima de plano (ms)</label><input type="number" step="100" data-k="dir.minShotMs">
+      <label>Se pisan → general tras (ms)</label><input type="number" step="50" data-k="dir.overlapMs">
+      <label>Risa → plano general</label><input type="checkbox" data-k="dir.laughWide">
+      <label>Silencio → plano general</label><input type="checkbox" data-k="dir.silenceWide">
+      <label>Silencio tras (ms)</label><input type="number" step="500" data-k="dir.silenceMs">
+      <label>Máx. primer plano (ms, 0 = off)</label><input type="number" step="1000" data-k="dir.maxCloseMs">
+      <label>Duración general de "variedad" (ms)</label><input type="number" step="500" data-k="dir.varietyWideMs">
+      <label>Corte manual congela AUTO (ms)</label><input type="number" step="500" data-k="dir.manualHoldMs">
+    </div></div></details>
+
+    <details><summary>Detección (boca)</summary><div class="body"><div class="grid">
+      <label>Umbral ON (habla)</label><input type="number" step="0.05" data-k="det.onTh">
+      <label>Umbral OFF</label><input type="number" step="0.05" data-k="det.offTh">
+      <label>Ataque (ms)</label><input type="number" step="50" data-k="det.attackMs">
+      <label>Release (ms) — pausas entre palabras</label><input type="number" step="50" data-k="det.releaseMs">
+      <label>Suavizado actividad (ms)</label><input type="number" step="10" data-k="det.smoothMs">
+      <label>Risa: sonrisa mín. (0-1)</label><input type="number" step="0.05" data-k="det.smileTh">
+      <label>Risa: apertura mandíbula mín. (0-1)</label><input type="number" step="0.05" data-k="det.laughJawTh">
+      <label>Risa: sostenida (ms)</label><input type="number" step="50" data-k="det.laughMs">
+      <label>Cara perdida tras (ms)</label><input type="number" step="100" data-k="det.lostMs">
+      <p class="hint wide">El medidor muestra la <i>actividad articulatoria</i> (variación por segundo de mandíbula, labios, forma de boca), sin el piso de ruido de cada persona. Una boca abierta quieta (bostezo, mueca) no dispara: hace falta modulación.</p>
+    </div></div></details>
+
+    <details open><summary>Salida (switcher)</summary><div class="body"><div class="grid">
+      <label>Tipo</label>
+      <select data-k="out.type">
+        <option value="none">Ninguna (ensayo)</option>
+        <option value="obs">OBS (websocket v5)</option>
+        <option value="vmix">vMix (HTTP API)</option>
+        <option value="companion">Bitfocus Companion</option>
+        <option value="http">HTTP genérico (sMix / otro)</option>
+      </select>
+
+      <label class="o-obs">URL websocket</label><input class="o-obs" type="text" data-k="out.obs.url">
+      <label class="o-obs">Contraseña</label><input class="o-obs" type="password" data-k="out.obs.pass">
+      <label class="o-obs">Studio mode (PVW + transición)</label><input class="o-obs" type="checkbox" data-k="out.obs.studio">
+
+      <label class="o-vmix">URL vMix</label><input class="o-vmix" type="text" data-k="out.vmix.url">
+      <label class="o-vmix">Función</label>
+      <select class="o-vmix" data-k="out.vmix.fn">
+        <option>Cut</option><option>Fade</option><option>Merge</option><option>Wipe</option>
+        <option>Stinger1</option><option>Stinger2</option><option>CutDirect</option>
+      </select>
+      <label class="o-vmix">Duración transición (ms)</label><input class="o-vmix" type="number" step="50" data-k="out.vmix.dur">
+
+      <label class="o-companion">URL Companion</label><input class="o-companion" type="text" data-k="out.companion.url">
+
+      <label class="o-http">Método</label>
+      <select class="o-http" data-k="out.http.method"><option>GET</option><option>POST</option></select>
+      <label class="o-http wide">Plantilla URL — variables: {target} {shot} {name} {reason}</label>
+      <input class="o-http wide" type="text" data-k="out.http.tpl">
+
+      <div class="wide" id="targets"></div>
+      <div class="wide" style="display:flex;gap:6px">
+        <button class="btn" id="btnReconnect">Reconectar</button>
+        <button class="btn" id="btnTestOut">Probar salida (general)</button>
+      </div>
+    </div></div></details>
+
+    <details><summary>Fuentes de video (análisis)</summary><div class="body">
+      <div id="sources"></div>
+      <div style="display:flex;gap:6px;margin-top:6px">
+        <button class="btn" id="btnAddSrc">+ fuente</button>
+        <button class="btn" id="btnDelSrc">− fuente</button>
+        <button class="btn" id="btnRefreshDev">↻ dispositivos</button>
+      </div>
+      <p class="hint">Si la cámara ya la tiene tomada OBS/vMix, alimentá el análisis con <b>OBS Virtual Camera</b>, la salida externa/virtual de vMix o <b>NDI Webcam Input</b> (NDI Tools) con el plano general.</p>
+    </div></details>
+
+    <details><summary>Motor / Config</summary><div class="body"><div class="grid">
+      <label>FPS de análisis</label><input type="number" min="5" max="60" data-k="mp.fps">
+      <label>Ancho de captura (px)</label><input type="number" step="10" data-k="mp.width">
+      <label>Delegate</label><select data-k="mp.delegate"><option>GPU</option><option>CPU</option></select>
+      <label>Caras máx. por fuente</label><input type="number" min="1" max="6" data-k="mp.numFaces">
+      <label class="wide">Base MediaPipe tasks-vision (CDN o carpeta local)</label>
+      <input class="wide" type="text" data-k="mp.base">
+      <label class="wide">Modelo face_landmarker.task</label>
+      <input class="wide" type="text" data-k="mp.model">
+      <div class="wide" style="display:flex;gap:6px;margin-top:4px">
+        <button class="btn" id="btnExport">Exportar config</button>
+        <label class="btn">Importar<input type="file" id="fileImport" accept=".json" hidden></label>
+        <button class="btn" id="btnReset">Reset</button>
+      </div>
+      <p class="hint wide">Cambios de motor/fuentes se aplican con "Iniciar cámaras".</p>
+    </div></div></details>
+
+    <details open><summary>Log</summary><div class="body"><pre id="log"></pre></div></details>
+  </aside>
+</main>
+
+<footer>
+  <kbd>A</kbd> AUTO on/off · <kbd>0</kbd>/<kbd>G</kbd> general · <kbd>1</kbd>–<kbd>4</kbd> corte manual a persona ·
+  Ensayo sin cámaras: mantener <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> = P1–P4 habla, <kbd>Z</kbd>/<kbd>X</kbd> = risa P1/P2
+</footer>
+
+<script type="module">
+/* =========================================================================
+   CONFIG
+   ========================================================================= */
+const COLORS = ['#3b8eea', '#e05cd0', '#2fbf71', '#f2a516'];
+const REGIONS = { F: [0, 1, 'Cuadro completo'], L: [0, .5, 'Mitad izquierda'], R: [.5, 1, 'Mitad derecha'],
+                  L3: [0, 1/3, 'Tercio izq.'], C3: [1/3, 2/3, 'Tercio centro'], R3: [2/3, 1, 'Tercio der.'] };
+const DEFAULTS = {
+  mp: { base: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14',
+        model: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+        delegate: 'GPU', fps: 20, width: 640, numFaces: 2 },
+  sources: [{ deviceId: '' }],
+  persons: [ { name: 'Persona 1', src: 0, region: 'L', gain: 1 },
+             { name: 'Persona 2', src: 0, region: 'R', gain: 1 } ],
+  targets: { W: 'General', P1: 'Cam 1', P2: 'Cam 2', P3: 'Cam 3', P4: 'Cam 4' },
+  det: { onTh: 1.0, offTh: 0.55, attackMs: 200, releaseMs: 800, smoothMs: 250,
+         smileTh: 0.5, laughJawTh: 0.15, laughMs: 500, lostMs: 700 },
+  dir: { confirmMs: 350, minShotMs: 2500, overlapMs: 900, laughWide: true, silenceWide: true,
+         silenceMs: 8000, maxCloseMs: 0, varietyWideMs: 3000, manualHoldMs: 5000 },
+  out: { type: 'none',
+         obs: { url: 'ws://127.0.0.1:4455', pass: '', studio: false },
+         vmix: { url: 'http://127.0.0.1:8088', fn: 'Cut', dur: 500 },
+         companion: { url: 'http://127.0.0.1:8000' },
+         http: { method: 'GET', tpl: 'http://127.0.0.1:9000/cut?shot={shot}&target={target}' } }
+};
+const LS_KEY = 'lipcam.cfg.v1';
+const clone = o => JSON.parse(JSON.stringify(o));
+function deepMerge(a, b) {
+  for (const k in b) {
+    const av = a[k], bv = b[k];
+    if (bv && typeof bv === 'object' && !Array.isArray(bv) && av && typeof av === 'object' && !Array.isArray(av)) deepMerge(av, bv);
+    else a[k] = bv;
+  }
+  return a;
+}
+function loadCfg() { try { return deepMerge(clone(DEFAULTS), JSON.parse(localStorage.getItem(LS_KEY)) || {}); } catch { return clone(DEFAULTS); } }
+let cfg = loadCfg();
+const save = () => localStorage.setItem(LS_KEY, JSON.stringify(cfg));
+const getPath = (o, p) => p.split('.').reduce((a, k) => a?.[k], o);
+function setPath(o, p, v) { const ks = p.split('.'), last = ks.pop(); ks.reduce((a, k) => a[k], o)[last] = v; }
+
+/* =========================================================================
+   ESTADO
+   ========================================================================= */
+const $ = (s, r = document) => r.querySelector(s);
+const S = { sources: [], tracks: [], devices: [], vision: null, fileset: null, running: false, fpsCount: 0, fpsT: 0 };
+const D = { auto: false, pgm: null, pgmSince: 0, pgmWhy: '', cand: null, candSince: 0, candWhy: '',
+            overlapSince: 0, silenceSince: 0, lockUntil: 0, varietyUntil: 0 };
+const shotName = k => !k ? '—' : k === 'W' ? 'GENERAL' : (cfg.persons[+k.slice(1) - 1]?.name || k);
+
+function log(msg, cls = '') {
+  const el = $('#log'), t = new Date().toLocaleTimeString('es-AR', { hour12: false });
+  el.textContent = `${t}  ${msg}\n` + el.textContent.split('\n').slice(0, 150).join('\n');
+}
+
+/* =========================================================================
+   TRACK POR PERSONA: extracción de features + VAD visual
+   ========================================================================= */
+function newTrack() {
+  return { present: false, lastSeen: 0, prevF: null, prevT: 0, act: 0, base: 0, net: 0,
+           speaking: false, since: 0, smile: 0, jaw: 0, laughSince: 0, laughOffSince: 0, laughing: false,
+           sim: false, simLaugh: false, spk: false, lau: false };
+}
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+/** Vector de articulación: blendshapes de boca + apertura geométrica normalizada por alto de cara. */
+function features(bs, lm) {
+  const g = {}; for (const c of bs.categories) g[c.categoryName] = c.score;
+  const faceH = dist(lm[10], lm[152]) || 1;
+  const gap = dist(lm[13], lm[14]) / faceH;      // labio sup/inf interno
+  const wid = dist(lm[61], lm[291]) / faceH;     // comisuras
+  const avg = (a, b) => ((g[a] || 0) + (g[b] || 0)) / 2;
+  return {
+    v: [ g.jawOpen || 0, avg('mouthLowerDownLeft', 'mouthLowerDownRight'), avg('mouthUpperUpLeft', 'mouthUpperUpRight'),
+         g.mouthFunnel || 0, g.mouthPucker || 0, g.mouthClose || 0, avg('mouthStretchLeft', 'mouthStretchRight'),
+         avg('mouthRollLower', 'mouthRollUpper'), gap * 4, wid * 2 ],
+    smile: avg('mouthSmileLeft', 'mouthSmileRight'),
+    jaw: g.jawOpen || 0
+  };
+}
+
+/** Integra un frame: actividad = EMA de |Δfeatures|/s; piso de ruido adaptativo (solo se adapta en silencio). */
+function feedTrack(tr, f, t) {
+  tr.present = true; tr.lastSeen = t;
+  if (tr.prevF) {
+    const dt = Math.min(0.25, Math.max(0.005, (t - tr.prevT) / 1000));
+    let d = 0; for (let k = 0; k < f.v.length; k++) d += Math.abs(f.v[k] - tr.prevF[k]);
+    const rate = d / dt;
+    tr.act += (rate - tr.act) * (1 - Math.exp(-dt / (cfg.det.smoothMs / 1000)));
+    if (!tr.speaking) {
+      const tau = tr.act < tr.base ? 0.5 : 6;   // baja rápido, sube lento
+      tr.base += (tr.act - tr.base) * (1 - Math.exp(-dt / tau));
+    }
+  }
+  tr.prevF = f.v; tr.prevT = t; tr.smile = f.smile; tr.jaw = f.jaw;
+}
+
+/** Evalúa estados con histéresis (se llama en cada tick, haya o no frame nuevo). */
+function evalTrack(tr, p, t) {
+  const d = cfg.det;
+  if (tr.present && t - tr.lastSeen > d.lostMs) { tr.present = false; tr.prevF = null; tr.act = 0; }
+  tr.net = tr.present ? Math.max(0, tr.act - tr.base) * (p.gain || 1) : 0;
+
+  if (!tr.present) { tr.speaking = false; tr.since = 0; }
+  else if (!tr.speaking) {
+    if (tr.net >= d.onTh) { tr.since ||= t; if (t - tr.since >= d.attackMs) { tr.speaking = true; tr.since = 0; } }
+    else tr.since = 0;
+  } else {
+    if (tr.net < d.offTh) { tr.since ||= t; if (t - tr.since >= d.releaseMs) { tr.speaking = false; tr.since = 0; } }
+    else tr.since = 0;
+  }
+
+  const raw = tr.present && tr.smile >= d.smileTh && tr.jaw >= d.laughJawTh;
+  if (raw) { tr.laughOffSince = 0; tr.laughSince ||= t; if (t - tr.laughSince >= d.laughMs) tr.laughing = true; }
+  else { tr.laughSince = 0; if (tr.laughing) { tr.laughOffSince ||= t; if (t - tr.laughOffSince >= 400) tr.laughing = false; } }
+
+  tr.spk = tr.speaking || tr.sim;
+  tr.lau = tr.laughing || tr.simLaugh;
+}
+
+/* =========================================================================
+   DIRECTOR: decide el plano
+   ========================================================================= */
+function directorTick(now) {
+  const c = cfg.dir, tr = S.tracks;
+  const speakers = []; tr.forEach((t, i) => t.spk && speakers.push(i));
+  const laughers = tr.filter(t => t.lau).length;
+  D.overlapSince = speakers.length >= 2 ? (D.overlapSince || now) : 0;
+  D.silenceSince = speakers.length === 0 ? (D.silenceSince || now) : 0;
+
+  let want = null, why = '';
+  if (now < D.varietyUntil) { want = 'W'; why = 'variedad'; }
+  else if (c.laughWide && laughers > 0) { want = 'W'; why = laughers > 1 ? 'risa (varios)' : 'risa'; }
+  else if (speakers.length >= 2) {
+    if (now - D.overlapSince >= c.overlapMs) { want = 'W'; why = 'se pisan'; }
+  }
+  else if (speakers.length === 1) { want = 'P' + (speakers[0] + 1); why = 'habla'; }
+  else if (c.silenceWide && now - D.silenceSince >= c.silenceMs) { want = 'W'; why = 'silencio'; }
+
+  if (c.maxCloseMs > 0 && now >= D.varietyUntil && D.pgm && D.pgm !== 'W' && now - D.pgmSince >= c.maxCloseMs) {
+    D.varietyUntil = now + c.varietyWideMs; want = 'W'; why = 'variedad (máx. primer plano)';
+  }
+  if (!want) { want = D.pgm; why = D.pgmWhy; }   // sin decisión → sostener
+
+  if (want !== D.cand) { D.cand = want; D.candSince = now; }
+  D.candWhy = why;
+
+  if (!D.auto || now < D.lockUntil || !want || want === D.pgm) return;
+  if (now - D.candSince < c.confirmMs) return;
+  if (D.pgm && now - D.pgmSince < c.minShotMs) return;
+  cut(want, why, 'AUTO');
+}
+
+function cut(shot, why, origin) {
+  const now = performance.now();
+  if (shot === D.pgm && origin === 'AUTO') return;
+  D.pgm = shot; D.pgmSince = now; D.pgmWhy = why;
+  log(`${origin} → ${shotName(shot)}  [${why}]  destino="${cfg.targets[shot] ?? ''}"`);
+  Out.send(shot, why);
+  renderShots();
+}
+function manualCut(shot) {
+  cut(shot, 'manual', 'MANUAL');
+  if (D.auto) D.lockUntil = performance.now() + cfg.dir.manualHoldMs;
+}
+
+/* =========================================================================
+   SALIDAS
+   ========================================================================= */
+async function sha256b64(s) {
+  const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return btoa(String.fromCharCode(...new Uint8Array(h)));
+}
+const OBS = {
+  ws: null, ok: false, rid: 0, timer: null,
+  connect() {
+    this.close();
+    const { url, pass } = cfg.out.obs;
+    setOut('OBS: conectando…', 'warn');
+    let ws; try { ws = new WebSocket(url, 'obswebsocket.json'); } catch (e) { setOut('OBS: URL inválida', 'err'); return; }
+    this.ws = ws;
+    ws.onmessage = async ev => {
+      const m = JSON.parse(ev.data);
+      if (m.op === 0) {
+        const d = { rpcVersion: 1, eventSubscriptions: 0 };
+        if (m.d.authentication) {
+          if (!crypto.subtle) { setOut('OBS: auth requiere localhost/https', 'err'); return; }
+          const { challenge, salt } = m.d.authentication;
+          d.authentication = await sha256b64(await sha256b64(pass + salt) + challenge);
+        }
+        ws.send(JSON.stringify({ op: 1, d }));
+      } else if (m.op === 2) { this.ok = true; setOut('OBS: conectado', 'ok'); log('OBS conectado'); }
+      else if (m.op === 7 && !m.d.requestStatus.result) log(`OBS error ${m.d.requestType}: ${m.d.requestStatus.comment || m.d.requestStatus.code}`);
+    };
+    ws.onclose = e => {
+      if (this.ws !== ws) return;
+      this.ok = false;
+      setOut(e.code === 4009 ? 'OBS: contraseña incorrecta' : 'OBS: desconectado', 'err');
+      if (cfg.out.type === 'obs' && e.code !== 4009) this.timer = setTimeout(() => this.connect(), 3000);
+    };
+  },
+  close() { clearTimeout(this.timer); if (this.ws) { const w = this.ws; this.ws = null; try { w.close(); } catch {} } this.ok = false; },
+  req(type, data = {}) {
+    if (!this.ok) { log('OBS no conectado: corte no enviado'); return; }
+    this.ws.send(JSON.stringify({ op: 6, d: { requestType: type, requestId: String(++this.rid), requestData: data } }));
+  },
+  cut(scene) {
+    if (cfg.out.obs.studio) { this.req('SetCurrentPreviewScene', { sceneName: scene }); this.req('TriggerStudioModeTransition'); }
+    else this.req('SetCurrentProgramScene', { sceneName: scene });
+  }
+};
+
+/** fetch "fire & forget": vMix/Companion no devuelven CORS; no-cors igual detecta host caído. */
+async function fireHttp(url, method = 'GET') {
+  try { await fetch(url, { method, mode: 'no-cors', cache: 'no-store' }); setOut(`${cfg.out.type}: enviado`, 'ok'); }
+  catch (e) { setOut(`${cfg.out.type}: sin respuesta`, 'err'); log(`Error HTTP → ${url}`); }
+}
+const strip = u => u.replace(/\/+$/, '');
+const Out = {
+  showFields() {
+    document.querySelectorAll('[class^="o-"],[class*=" o-"]').forEach(el => {
+      const m = [...el.classList].find(c => c.startsWith('o-')); el.classList.toggle('hidden', m !== 'o-' + cfg.out.type);
+    });
+  },
+  init() {
+    OBS.close();
+    const t = cfg.out.type;
+    this.showFields();
+    if (t === 'obs') OBS.connect();
+    else setOut(t === 'none' ? 'Salida: ensayo (no envía)' : `Salida: ${t}`, t === 'none' ? '' : 'ok');
+    renderTargets();
+  },
+  send(shot, why) {
+    const target = String(cfg.targets[shot] ?? '').trim();
+    const o = cfg.out;
+    if (o.type === 'none') return;
+    if (!target) { log(`Sin destino configurado para ${shotName(shot)}`); return; }
+    switch (o.type) {
+      case 'obs': OBS.cut(target); break;
+      case 'vmix': {
+        let u = `${strip(o.vmix.url)}/api/?Function=${encodeURIComponent(o.vmix.fn)}&Input=${encodeURIComponent(target)}`;
+        if (!/^Cut/.test(o.vmix.fn)) u += `&Duration=${+o.vmix.dur || 0}`;
+        fireHttp(u); break;
+      }
+      case 'companion': fireHttp(`${strip(o.companion.url)}/api/location/${target.replace(/^\/|\/$/g, '')}/press`, 'POST'); break;
+      case 'http': {
+        const u = o.http.tpl.replaceAll('{target}', encodeURIComponent(target)).replaceAll('{shot}', shot)
+          .replaceAll('{name}', encodeURIComponent(shotName(shot))).replaceAll('{reason}', encodeURIComponent(why || ''));
+        fireHttp(u, o.http.method); break;
+      }
+    }
+  }
+};
+function setOut(txt, cls) { const el = $('#chOut'); el.textContent = txt; el.className = 'chip ' + (cls || ''); }
+
+/* =========================================================================
+   FUENTES DE VIDEO + MEDIAPIPE
+   ========================================================================= */
+async function ensureVision() {
+  if (S.vision && S.visionBase === cfg.mp.base) return;
+  setEngine('cargando MediaPipe…', 'warn');
+  S.vision = await import(/* @vite-ignore */ `${strip(cfg.mp.base)}/vision_bundle.mjs`);
+  S.fileset = await S.vision.FilesetResolver.forVisionTasks(`${strip(cfg.mp.base)}/wasm`);
+  S.visionBase = cfg.mp.base;
+}
+async function createLandmarker() {
+  const opts = d => ({ baseOptions: { modelAssetPath: cfg.mp.model, delegate: d }, runningMode: 'VIDEO',
+    numFaces: Math.max(1, +cfg.mp.numFaces || 2), outputFaceBlendshapes: true,
+    minFaceDetectionConfidence: .5, minFacePresenceConfidence: .5, minTrackingConfidence: .5 });
+  try { return await S.vision.FaceLandmarker.createFromOptions(S.fileset, opts(cfg.mp.delegate)); }
+  catch (e) {
+    if (cfg.mp.delegate === 'GPU') { log('GPU no disponible, uso CPU'); return S.vision.FaceLandmarker.createFromOptions(S.fileset, opts('CPU')); }
+    throw e;
+  }
+}
+async function refreshDevices(askPermission) {
+  try {
+    if (askPermission) { const st = await navigator.mediaDevices.getUserMedia({ video: true }); st.getTracks().forEach(t => t.stop()); }
+    S.devices = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  } catch (e) { log('Sin acceso a cámaras: ' + e.message); }
+  renderSources();
+}
+function stopSource(i) {
+  const s = S.sources[i]; if (!s) return;
+  s.stream?.getTracks().forEach(t => { t.onended = null; t.stop(); });
+  s.stream = null; s.alive = false;
+}
+async function startSource(i) {
+  const s = S.sources[i] ||= { idx: i, lm: null, lastTs: 0, lastVT: -1, lastFrameAt: 0, faces: [] };
+  stopSource(i);
+  const stage = ensureStage(i);
+  const dev = cfg.sources[i]?.deviceId;
+  const w = +cfg.mp.width || 640;
+  const st = await navigator.mediaDevices.getUserMedia({ audio: false, video: {
+    deviceId: dev ? { exact: dev } : undefined, width: { ideal: w }, height: { ideal: Math.round(w * 9 / 16) }, frameRate: { ideal: 30 } } });
+  s.stream = st; s.video = stage.video; s.canvas = stage.canvas; s.ctx = stage.canvas.getContext('2d');
+  s.video.srcObject = st; await s.video.play();
+  stage.empty.classList.add('hidden');
+  const label = st.getVideoTracks()[0].label;
+  stage.tag.textContent = `Fuente ${i + 1}: ${label}`;
+  st.getVideoTracks()[0].onended = () => { log(`Fuente ${i + 1} perdida, reintento en 3 s`); s.alive = false; setTimeout(() => startSource(i).catch(e => log(e.message)), 3000); };
+  if (!s.lm) s.lm = await createLandmarker();
+  s.alive = true; s.lastFrameAt = performance.now();
+  log(`Fuente ${i + 1} OK: ${label} (${s.video.videoWidth}x${s.video.videoHeight})`);
+}
+async function startAll() {
+  $('#btnStart').disabled = true;
+  try {
+    await ensureVision();
+    // landmarkers nuevos si cambió config de motor
+    S.sources.forEach(s => { s?.lm?.close?.(); if (s) s.lm = null; });
+    for (let i = 0; i < cfg.sources.length; i++) {
+      try { await startSource(i); } catch (e) { log(`Fuente ${i + 1}: ${e.name} ${e.message}`); }
+    }
+    for (let i = cfg.sources.length; i < S.sources.length; i++) stopSource(i);
+    S.running = true; setEngine('Motor: corriendo', 'ok');
+    refreshDevices(false);
+  } catch (e) { setEngine('Motor: error', 'err'); log('Error motor: ' + e.message); }
+  $('#btnStart').disabled = false;
+}
+function setEngine(t, c) { const el = $('#chEngine'); el.textContent = t; el.className = 'chip ' + (c || ''); }
+
+/** Procesa un frame de una fuente y reparte caras a personas según región. */
+function processSource(s, now) {
+  if (!s?.alive || !s.lm || s.video.readyState < 2) return;
+  if (s.video.currentTime === s.lastVT) return;     // sin frame nuevo
+  s.lastVT = s.video.currentTime; s.lastFrameAt = now;
+  const ts = Math.max(Math.round(now), s.lastTs + 1); s.lastTs = ts;
+  // El frame pasa por un canvas: más robusto que entregar el <video> directo (algunos drivers/headless devuelven
+  // landmarks basura) y permite limitar la resolución de análisis.
+  const v = s.video, sc = Math.min(1, (+cfg.mp.width || 640) / v.videoWidth);
+  const gw = Math.round(v.videoWidth * sc), gh = Math.round(v.videoHeight * sc);
+  s.grab ||= document.createElement('canvas');
+  if (s.grab.width !== gw || s.grab.height !== gh) { s.grab.width = gw; s.grab.height = gh; s.gctx = s.grab.getContext('2d'); }
+  s.gctx.drawImage(v, 0, 0, gw, gh);
+  let res; try { res = s.lm.detectForVideo(s.grab, ts); } catch (e) { log('detect: ' + e.message); return; }
+  S.fpsCount++;
+
+  const faces = (res.faceLandmarks || []).map((lm, k) => {
+    let x0 = 1, x1 = 0, y0 = 1, y1 = 0;
+    for (const p of lm) { if (p.x < x0) x0 = p.x; if (p.x > x1) x1 = p.x; if (p.y < y0) y0 = p.y; if (p.y > y1) y1 = p.y; }
+    return { lm, bs: res.faceBlendshapes?.[k], cx: lm[1].x, box: [x0, y0, x1, y1], size: x1 - x0, owner: -1 };
+  });
+  // asignación: regiones más angostas primero, cara más grande dentro de la región
+  const ps = cfg.persons.map((p, i) => ({ p, i })).filter(o => +o.p.src === s.idx)
+    .sort((a, b) => (REGIONS[a.p.region][1] - REGIONS[a.p.region][0]) - (REGIONS[b.p.region][1] - REGIONS[b.p.region][0]));
+  for (const { p, i } of ps) {
+    const [r0, r1] = REGIONS[p.region] || REGIONS.F;
+    const f = faces.filter(f => f.owner < 0 && f.cx >= r0 && f.cx < r1 && f.bs).sort((a, b) => b.size - a.size)[0];
+    if (f) { f.owner = i; feedTrack(S.tracks[i], features(f.bs, f.lm), now); }
+  }
+  s.faces = faces;
+  drawOverlay(s, ps);
+}
+
+let LIPS = null;
+function drawOverlay(s, ps) {
+  if (document.hidden) return;
+  const { canvas: c, ctx, video: v } = s;
+  if (c.width !== v.videoWidth) { c.width = v.videoWidth; c.height = v.videoHeight; }
+  const W = c.width, H = c.height;
+  ctx.clearRect(0, 0, W, H);
+  // divisores de región
+  ctx.setLineDash([6, 6]); ctx.lineWidth = 1; ctx.strokeStyle = '#ffffff55';
+  for (const { p } of ps) { const [r0, r1] = REGIONS[p.region] || REGIONS.F;
+    for (const x of [r0, r1]) if (x > 0 && x < 1) { ctx.beginPath(); ctx.moveTo(x * W, 0); ctx.lineTo(x * W, H); ctx.stroke(); } }
+  ctx.setLineDash([]);
+  LIPS ||= S.vision?.FaceLandmarker?.FACE_LANDMARKS_LIPS || [];
+  for (const f of s.faces) {
+    const tr = f.owner >= 0 ? S.tracks[f.owner] : null;
+    const col = f.owner >= 0 ? COLORS[f.owner % 4] : '#888';
+    const [x0, y0, x1, y1] = f.box;
+    ctx.lineWidth = tr?.spk ? 5 : 2;
+    ctx.strokeStyle = tr?.lau ? '#f5d90a' : tr?.spk ? '#2fbf71' : col;
+    ctx.strokeRect(x0 * W, y0 * H, (x1 - x0) * W, (y1 - y0) * H);
+    ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.beginPath();
+    for (const { start, end } of LIPS) { const a = f.lm[start], b = f.lm[end]; ctx.moveTo(a.x * W, a.y * H); ctx.lineTo(b.x * W, b.y * H); }
+    ctx.stroke();
+    ctx.font = '600 16px system-ui'; ctx.fillStyle = '#000a';
+    const label = f.owner >= 0 ? `${cfg.persons[f.owner].name}${tr.lau ? ' · RÍE' : tr.spk ? ' · HABLA' : ''}` : 'sin asignar';
+    const tw = ctx.measureText(label).width + 10;
+    ctx.fillRect(x0 * W, y0 * H - 22, tw, 22); ctx.fillStyle = '#fff'; ctx.fillText(label, x0 * W + 5, y0 * H - 6);
+  }
+}
+
+/* =========================================================================
+   LOOP: ticker en Worker (no lo frena el throttling de pestañas en 2º plano)
+   ========================================================================= */
+function loop() {
+  const now = performance.now();
+  for (const s of S.sources) {
+    processSource(s, now);
+    if (s?.alive && now - s.lastFrameAt > 2000 && !s.warned) { s.warned = true; log(`Fuente ${s.idx + 1}: sin frames`); }
+    if (s && now - s.lastFrameAt < 2000) s.warned = false;
+  }
+  cfg.persons.forEach((p, i) => evalTrack(S.tracks[i], p, now));
+  directorTick(now);
+  if (!document.hidden) updateUi(now);
+}
+let ticker;
+function startTicker() {
+  const ms = Math.round(1000 / Math.min(60, Math.max(5, +cfg.mp.fps || 20)));
+  try {
+    if (!ticker) {
+      const src = 'let id=null;onmessage=e=>{clearInterval(id);id=setInterval(()=>postMessage(0),e.data)}';
+      ticker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+      ticker.onmessage = loop;
+    }
+    ticker.postMessage(ms);
+  } catch { clearInterval(S.iv); S.iv = setInterval(loop, ms); }
+}
+
+/* =========================================================================
+   UI
+   ========================================================================= */
+function bindAll(root = document) {
+  root.querySelectorAll('[data-k]').forEach(el => {
+    const k = el.dataset.k, v = getPath(cfg, k);
+    if (el.type === 'checkbox') el.checked = !!v; else el.value = v ?? '';
+    el.onchange = el.oninput = () => {
+      const nv = el.type === 'checkbox' ? el.checked : (el.type === 'number' || el.type === 'range') ? parseFloat(el.value) : el.value;
+      if (typeof nv === 'number' && isNaN(nv)) return;
+      setPath(cfg, k, nv); save(); onCfg(k);
+    };
+  });
+}
+function onCfg(k) {
+  if (k === 'out.type' || k.startsWith('out.obs')) { if (k === 'out.type' || k === 'out.obs.studio') Out.init(); }
+  if (k === 'mp.fps') startTicker();
+  if (/^persons\.\d+\.name$/.test(k)) { renderShots(); renderTargets(); }
+  if (/^persons\.\d+\.(src|region)$/.test(k)) { cfg.persons.forEach(p => p.src = +p.src); save(); }
+  if (/^sources\.\d+\.deviceId$/.test(k) && S.running) { const i = +k.split('.')[1]; startSource(i).catch(e => log(e.message)); }
+}
+
+function renderShots() {
+  const keys = ['W', ...cfg.persons.map((_, i) => 'P' + (i + 1))];
+  $('#shots').innerHTML = keys.map((k, n) =>
+    `<button class="shot" data-shot="${k}"><b>${shotName(k)}</b><span>[${k === 'W' ? '0' : n}] → ${cfg.targets[k] || '<sin destino>'}</span></button>`).join('');
+  $('#shots').querySelectorAll('.shot').forEach(b => b.onclick = () => manualCut(b.dataset.shot));
+  markShots();
+}
+function markShots() {
+  $('#shots').querySelectorAll('.shot').forEach(b => {
+    b.classList.toggle('pgm', b.dataset.shot === D.pgm);
+    b.classList.toggle('cand', b.dataset.shot === D.cand && D.auto);
+  });
+}
+function renderTargets() {
+  const ph = { none: 'destino', obs: 'Nombre de escena', vmix: 'N° / nombre de input', companion: 'página/fila/columna  ej: 1/0/2', http: 'valor de {target}' }[cfg.out.type];
+  const keys = ['W', ...cfg.persons.map((_, i) => 'P' + (i + 1))];
+  $('#targets').innerHTML = `<p class="hint" style="margin:8px 0 4px">Destino de cada plano:</p><div class="grid">` +
+    keys.map(k => `<label>${shotName(k)}</label><input type="text" placeholder="${ph}" data-k="targets.${k}">`).join('') + '</div>';
+  bindAll($('#targets'));
+  $('#targets').querySelectorAll('input').forEach(el => el.addEventListener('change', renderShots));
+}
+function renderPersons() {
+  const srcOpts = cfg.sources.map((_, i) => `<option value="${i}">Fuente ${i + 1}</option>`).join('');
+  const regOpts = Object.entries(REGIONS).map(([k, v]) => `<option value="${k}">${v[2]}</option>`).join('');
+  $('#persons').innerHTML = cfg.persons.map((p, i) => `
+    <div class="person">
+      <div class="row"><span class="dot" style="background:${COLORS[i % 4]}"></span>
+        <input type="text" data-k="persons.${i}.name"></div>
+      <div class="row"><select data-k="persons.${i}.src">${srcOpts}</select><select data-k="persons.${i}.region">${regOpts}</select></div>
+      <div class="meter" id="m${i}"><i></i><u class="off"></u><u class="on"></u></div>
+      <div class="row" style="margin-top:6px"><label style="color:var(--mut);white-space:nowrap">Sensibilidad</label>
+        <input type="range" min="0.2" max="4" step="0.05" data-k="persons.${i}.gain" style="flex:1"><span id="g${i}"></span></div>
+      <div class="flags" id="f${i}"></div>
+    </div>`).join('') +
+    `<div style="display:flex;gap:6px"><button class="btn" id="btnAddP">+ persona</button><button class="btn" id="btnDelP">− persona</button></div>`;
+  bindAll($('#persons'));
+  $('#btnAddP').onclick = () => { if (cfg.persons.length >= 4) return; const n = cfg.persons.length;
+    cfg.persons.push({ name: 'Persona ' + (n + 1), src: 0, region: 'F', gain: 1 }); S.tracks.push(newTrack()); save(); renderAll(); };
+  $('#btnDelP').onclick = () => { if (cfg.persons.length <= 1) return; cfg.persons.pop(); S.tracks.pop(); save(); renderAll(); };
+}
+function renderSources() {
+  $('#sources').innerHTML = cfg.sources.map((s, i) => `
+    <div class="grid" style="margin-bottom:6px"><label>Fuente ${i + 1}</label>
+      <select data-k="sources.${i}.deviceId" style="grid-column:1 / -1"><option value="">(predeterminada)</option>
+      ${S.devices.map(d => `<option value="${d.deviceId}">${d.label || d.deviceId.slice(0, 12)}</option>`).join('')}</select></div>`).join('');
+  bindAll($('#sources'));
+}
+function ensureStage(i) {
+  let el = $('#stage' + i);
+  if (!el) {
+    el = document.createElement('div'); el.className = 'stage'; el.id = 'stage' + i;
+    el.innerHTML = `<div class="empty">Fuente ${i + 1}: sin iniciar</div><video muted playsinline></video><canvas></canvas><div class="tag">Fuente ${i + 1}</div>`;
+    $('#stages').appendChild(el);
+  }
+  return { video: $('video', el), canvas: $('canvas', el), tag: $('.tag', el), empty: $('.empty', el) };
+}
+function renderStages() {
+  cfg.sources.forEach((_, i) => ensureStage(i));
+  [...$('#stages').children].forEach(el => { if (+el.id.slice(5) >= cfg.sources.length) el.remove(); });
+}
+function renderAll() { renderPersons(); renderSources(); renderStages(); renderShots(); renderTargets(); bindAll(); Out.showFields(); }
+
+function updateUi(now) {
+  const d = cfg.det, scale = Math.max(d.onTh * 2.5, 1);
+  cfg.persons.forEach((p, i) => {
+    const tr = S.tracks[i], m = $('#m' + i); if (!m) return;
+    m.querySelector('i').style.width = Math.min(100, (tr.sim ? scale : tr.net) / scale * 100) + '%';
+    m.querySelector('u.on').style.left = (d.onTh / scale * 100) + '%';
+    m.querySelector('u.off').style.left = (d.offTh / scale * 100) + '%';
+    m.classList.toggle('spk', tr.spk);
+    $('#g' + i).textContent = (+p.gain).toFixed(2);
+    const fl = [];
+    if (tr.spk) fl.push('<span class="flag spk">HABLA</span>');
+    if (tr.lau) fl.push('<span class="flag lau">RÍE</span>');
+    if (!tr.present && S.running) fl.push('<span class="flag nf">SIN CARA</span>');
+    if (tr.sim || tr.simLaugh) fl.push('<span class="flag sim">SIM</span>');
+    fl.push(`<span class="flag">act ${tr.net.toFixed(2)} · piso ${tr.base.toFixed(2)} · sonrisa ${tr.smile.toFixed(2)}</span>`);
+    $('#f' + i).innerHTML = fl.join('');
+  });
+  $('#pgmName').textContent = shotName(D.pgm);
+  $('#pgmWhy').textContent = D.pgm ? `${D.pgmWhy} · ${((now - D.pgmSince) / 1000).toFixed(1)} s` : '—';
+  const lock = D.lockUntil > now ? ` (AUTO congelado ${((D.lockUntil - now) / 1000).toFixed(1)} s)` : '';
+  $('#candName').textContent = `${shotName(D.cand)}${D.candWhy ? ' · ' + D.candWhy : ''}${lock}`;
+  markShots();
+  if (now - S.fpsT > 1000) {
+    const n = S.sources.filter(s => s?.alive).length || 1;
+    $('#chFps').textContent = `${(S.fpsCount * 1000 / (now - S.fpsT) / n).toFixed(0)} fps análisis`;
+    S.fpsCount = 0; S.fpsT = now;
+  }
+}
+
+function setAuto(on) {
+  D.auto = on; D.lockUntil = 0;
+  const b = $('#btnAuto'); b.textContent = on ? 'AUTO ON' : 'AUTO OFF'; b.className = 'btn auto ' + (on ? 'on' : 'off');
+  log(on ? 'AUTO activado' : 'AUTO desactivado');
+}
+
+/* ---------- eventos ---------- */
+$('#btnStart').onclick = startAll;
+$('#btnAuto').onclick = () => setAuto(!D.auto);
+$('#btnReconnect').onclick = () => Out.init();
+$('#btnTestOut').onclick = () => manualCut('W');
+$('#btnAddSrc').onclick = () => { if (cfg.sources.length >= 4) return; cfg.sources.push({ deviceId: '' }); save(); renderAll(); };
+$('#btnDelSrc').onclick = () => { if (cfg.sources.length <= 1) return; stopSource(cfg.sources.length - 1); cfg.sources.pop();
+  cfg.persons.forEach(p => { if (p.src >= cfg.sources.length) p.src = 0; }); save(); renderAll(); };
+$('#btnRefreshDev').onclick = () => refreshDevices(true);
+$('#btnExport').onclick = () => { const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(cfg, null, 2)], { type: 'application/json' })); a.download = 'lipcam-config.json'; a.click(); };
+$('#fileImport').onchange = async e => { try { cfg = deepMerge(clone(DEFAULTS), JSON.parse(await e.target.files[0].text())); save();
+  S.tracks = cfg.persons.map(newTrack); renderAll(); Out.init(); log('Config importada'); } catch (err) { log('Import inválido: ' + err.message); } };
+$('#btnReset').onclick = () => { if (!confirm('¿Volver a la configuración por defecto?')) return; cfg = clone(DEFAULTS); save(); S.tracks = cfg.persons.map(newTrack); renderAll(); Out.init(); };
+
+const SIM = { KeyQ: 0, KeyW: 1, KeyE: 2, KeyR: 3 }, SIML = { KeyZ: 0, KeyX: 1 };
+function key(e, down) {
+  if (e.target.matches('input,select,textarea')) return;
+  if (e.code in SIM) { const t = S.tracks[SIM[e.code]]; if (t) t.sim = down; return; }
+  if (e.code in SIML) { const t = S.tracks[SIML[e.code]]; if (t) t.simLaugh = down; return; }
+  if (!down || e.repeat) return;
+  if (e.code === 'KeyA') setAuto(!D.auto);
+  else if (e.key === '0' || e.code === 'KeyG') manualCut('W');
+  else if (/^[1-4]$/.test(e.key) && +e.key <= cfg.persons.length) manualCut('P' + e.key);
+}
+addEventListener('keydown', e => key(e, true));
+addEventListener('keyup', e => key(e, false));
+addEventListener('blur', () => S.tracks.forEach(t => { t.sim = false; t.simLaugh = false; }));
+
+/* ---------- init ---------- */
+S.tracks = cfg.persons.map(newTrack);
+renderAll();
+Out.init();
+startTicker();
+if (!isSecureContext) log('ATENCIÓN: abrir desde http://localhost o file:// (cámara y auth OBS requieren contexto seguro).');
+navigator.mediaDevices?.enumerateDevices().then(d => { S.devices = d.filter(x => x.kind === 'videoinput'); renderSources(); });
+log('Listo. Configurá personas/salida y presioná "Iniciar cámaras". AUTO arranca apagado.');
+window.__lipcam = { S, D, cfg: () => cfg };   // debug
+</script>
+</body>
+</html>
